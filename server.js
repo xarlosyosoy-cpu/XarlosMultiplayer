@@ -1,52 +1,228 @@
+// FNF Replay server: WebSocket (ws) y HTTP (POST /replay), con la misma lógica de salas.
 const WebSocket = require('ws');
 const http = require('http');
 
 const PORT = process.env.PORT || 7777;
-const server = http.createServer();
-const wss = new WebSocket.Server({ server });
+const MAX_PLAYERS = 4;
+const MAX_BODY = 64 * 1024;
+const SESSION_TIMEOUT_MS = 60 * 1000;
+const MAX_QUEUE = 500;
 
-// roomCode -> { players: Map, isPublic: bool, hostId: string, mods: object }
-const rooms = new Map();
+const rooms = new Map();    // código -> { players: Map<id, player>, isPublic, hostId, mods }
+const sessions = new Map(); // id HTTP -> { player, queue, lastSeen }
 
 function generateCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code = '';
-  for (let i = 0; i < 5; i++) {
-    code += chars[Math.floor(Math.random() * chars.length)];
-  }
+  let code;
+  do {
+    code = '';
+    for (let i = 0; i < 5; i++) code += chars[Math.floor(Math.random() * chars.length)];
+  } while (rooms.has(code));
   return code;
+}
+
+function safeName(name, fallback) {
+  const s = typeof name === 'string' ? name.trim().slice(0, 20) : '';
+  return s.length > 0 ? s : fallback;
+}
+
+// Un jugador tiene id, sala, nombre y una función send(obj) que lo entrega
+// por WebSocket o lo deja en la cola de su sesión HTTP.
+function makePlayer(id, send) {
+  return { id, send, roomCode: null, name: 'Player', mods: {} };
 }
 
 function broadcastToRoom(roomCode, message, excludeId = null) {
   const room = rooms.get(roomCode);
   if (!room) return;
-
   for (const [id, player] of room.players) {
-    if (id !== excludeId && player.ws.readyState === WebSocket.OPEN) {
-      player.ws.send(JSON.stringify(message));
-    }
+    if (id !== excludeId) player.send(message);
   }
 }
 
-function sendToPlayer(roomCode, playerId, message) {
-  const room = rooms.get(roomCode);
+function leaveRoom(player) {
+  const code = player.roomCode;
+  if (!code) return;
+  player.roomCode = null;
+  const room = rooms.get(code);
   if (!room) return;
-  const player = room.players.get(playerId);
-  if (player && player.ws.readyState === WebSocket.OPEN) {
-    player.ws.send(JSON.stringify(message));
+  room.players.delete(player.id);
+  broadcastToRoom(code, { type: 'player_left', id: player.id, players: room.players.size });
+  if (room.players.size === 0) {
+    rooms.delete(code);
+    console.log(`[Sala] ${code} eliminada`);
   }
 }
+
+function addToRoom(player, code, room, name) {
+  player.roomCode = code;
+  player.name = safeName(name, 'Player');
+  room.players.set(player.id, player);
+  broadcastToRoom(code, {
+    type: 'player_joined',
+    id: player.id,
+    name: player.name,
+    players: room.players.size
+  }, player.id);
+  player.send({ type: 'joined', code, players: room.players.size, hostMods: room.mods });
+}
+
+function handleMessage(player, msg) {
+  if (!msg || typeof msg.type !== 'string') return;
+
+  switch (msg.type) {
+    case 'create': {
+      leaveRoom(player);
+      const code = generateCode();
+      const isPublic = msg.public !== false;
+      rooms.set(code, {
+        players: new Map([[player.id, player]]),
+        isPublic,
+        hostId: player.id,
+        mods: msg.mods || {}
+      });
+      player.roomCode = code;
+      player.name = safeName(msg.name, 'Host');
+      player.send({ type: 'created', code, isPublic });
+      console.log(`[Sala] ${code} creada (${isPublic ? 'pública' : 'privada'})`);
+      break;
+    }
+
+    case 'join': {
+      const code = String(msg.code || '').toUpperCase();
+      const room = rooms.get(code);
+      if (!room) {
+        player.send({ type: 'error', message: 'Sala no encontrada' });
+        break;
+      }
+      if (player.roomCode !== code) {
+        if (room.players.size >= MAX_PLAYERS) {
+          player.send({ type: 'error', message: 'Sala llena' });
+          break;
+        }
+        leaveRoom(player);
+        addToRoom(player, code, room, msg.name);
+      } else {
+        player.send({ type: 'joined', code, players: room.players.size, hostMods: room.mods });
+      }
+      break;
+    }
+
+    case 'join_random': {
+      leaveRoom(player);
+      let found = null;
+      for (const [code, room] of rooms) {
+        if (room.isPublic && room.players.size < MAX_PLAYERS) {
+          found = code;
+          break;
+        }
+      }
+      if (found) {
+        addToRoom(player, found, rooms.get(found), msg.name);
+      } else {
+        const code = generateCode();
+        rooms.set(code, {
+          players: new Map([[player.id, player]]),
+          isPublic: true,
+          hostId: player.id,
+          mods: msg.mods || {}
+        });
+        player.roomCode = code;
+        player.name = safeName(msg.name, 'Player');
+        player.send({ type: 'created', code, isPublic: true });
+      }
+      break;
+    }
+
+    case 'leave':
+      leaveRoom(player);
+      break;
+
+    case 'ping':
+      player.send({ type: 'pong', t: msg.t });
+      break;
+
+    case 'hit':
+    case 'miss':
+    case 'chat':
+    case 'game':
+    case 'ready':
+    case 'start':
+      if (player.roomCode) {
+        broadcastToRoom(player.roomCode, { ...msg, from: player.id, name: player.name }, player.id);
+      }
+      break;
+
+    default:
+      break;
+  }
+}
+
+// ---- HTTP: POST /replay con JSON {id, type, ...}. Responde {"msgs": [...]} ----
+const server = http.createServer((req, res) => {
+  if (req.method !== 'POST' || req.url !== '/replay') {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('Not found');
+    return;
+  }
+
+  const chunks = [];
+  let size = 0;
+  req.on('data', (c) => {
+    size += c.length;
+    if (size > MAX_BODY) {
+      req.destroy();
+      return;
+    }
+    chunks.push(c);
+  });
+
+  req.on('end', () => {
+    let msg = null;
+    try {
+      msg = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch (e) {
+      msg = null;
+    }
+
+    res.setHeader('Content-Type', 'application/json');
+    if (!msg || typeof msg.id !== 'string' || msg.id.length === 0 || msg.id.length > 32) {
+      res.writeHead(400);
+      res.end(JSON.stringify({ msgs: [] }));
+      return;
+    }
+
+    const sid = 'h' + msg.id;
+    let session = sessions.get(sid);
+    if (!session) {
+      const queue = [];
+      const player = makePlayer(sid, (obj) => {
+        if (queue.length < MAX_QUEUE) queue.push(obj);
+      });
+      session = { player, queue, lastSeen: Date.now() };
+      sessions.set(sid, session);
+    }
+    session.lastSeen = Date.now();
+
+    if (msg.type !== 'poll') handleMessage(session.player, msg);
+
+    const out = session.queue.splice(0, session.queue.length);
+    res.writeHead(200);
+    res.end(JSON.stringify({ msgs: out }));
+  });
+
+  req.on('error', () => {});
+});
+
+// ---- WebSocket (mismo servidor HTTP) ----
+const wss = new WebSocket.Server({ server });
 
 wss.on('connection', (ws) => {
-  const player = {
-    id: Math.random().toString(36).substring(2, 10),
-    ws: ws,
-    roomCode: null,
-    name: 'Player',
-    mods: {}
-  };
-
-  console.log(`[+] Conectado: ${player.id}`);
+  const id = 'w' + Math.random().toString(36).substring(2, 10);
+  const player = makePlayer(id, (obj) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  });
+  console.log(`[+] Conectado: ${id}`);
 
   ws.on('message', (raw) => {
     let msg;
@@ -55,232 +231,26 @@ wss.on('connection', (ws) => {
     } catch (e) {
       return;
     }
-
-    switch (msg.type) {
-
-      // ======================
-      // SALAS
-      // ======================
-      case 'create': {
-        const code = generateCode();
-        const isPublic = msg.public !== false;
-
-        rooms.set(code, {
-          players: new Map([[player.id, player]]),
-          isPublic,
-          hostId: player.id,
-          mods: msg.mods || {}
-        });
-
-        player.roomCode = code;
-        player.name = msg.name || 'Host';
-        player.mods = msg.mods || {};
-
-        ws.send(JSON.stringify({
-          type: 'created',
-          code,
-          isPublic
-        }));
-
-        console.log(`[Sala] ${code} creada (${isPublic ? 'pública' : 'privada'})`);
-        break;
-      }
-
-      case 'join': {
-        const room = rooms.get(msg.code);
-        if (!room) {
-          ws.send(JSON.stringify({ type: 'error', message: 'Sala no encontrada' }));
-          return;
-        }
-        if (room.players.size >= 4) {
-          ws.send(JSON.stringify({ type: 'error', message: 'Sala llena' }));
-          return;
-        }
-
-        player.roomCode = msg.code;
-        player.name = msg.name || 'Player';
-        player.mods = msg.mods || {};
-        room.players.set(player.id, player);
-
-        broadcastToRoom(msg.code, {
-          type: 'player_joined',
-          id: player.id,
-          name: player.name,
-          players: room.players.size
-        }, player.id);
-
-        ws.send(JSON.stringify({
-          type: 'joined',
-          code: msg.code,
-          players: room.players.size,
-          hostMods: room.mods
-        }));
-        break;
-      }
-
-      case 'join_random': {
-        let found = null;
-        for (const [code, room] of rooms) {
-          if (room.isPublic && room.players.size < 4) {
-            found = code;
-            break;
-          }
-        }
-
-        if (!found) {
-          const newCode = generateCode();
-          rooms.set(newCode, {
-            players: new Map([[player.id, player]]),
-            isPublic: true,
-            hostId: player.id,
-            mods: msg.mods || {}
-          });
-          player.roomCode = newCode;
-          player.name = msg.name || 'Player';
-          player.mods = msg.mods || {};
-
-          ws.send(JSON.stringify({
-            type: 'created',
-            code: newCode,
-            isPublic: true
-          }));
-        } else {
-          const room = rooms.get(found);
-          player.roomCode = found;
-          player.name = msg.name || 'Player';
-          player.mods = msg.mods || {};
-          room.players.set(player.id, player);
-
-          broadcastToRoom(found, {
-            type: 'player_joined',
-            id: player.id,
-            name: player.name,
-            players: room.players.size
-          }, player.id);
-
-          ws.send(JSON.stringify({
-            type: 'joined',
-            code: found,
-            players: room.players.size,
-            hostMods: room.mods
-          }));
-        }
-        break;
-      }
-
-      // ======================
-      // SEÑALIZACIÓN WEBRTC (P2P)
-      // ======================
-      case 'webrtc_offer':
-      case 'webrtc_answer':
-      case 'webrtc_ice': {
-        if (!player.roomCode) return;
-        sendToPlayer(player.roomCode, msg.to, {
-          type: msg.type,
-          from: player.id,
-          data: msg.data
-        });
-        break;
-      }
-
-      // ======================
-      // COMPROBACIÓN DE MODS
-      // ======================
-      case 'check_mods': {
-        if (!player.roomCode) return;
-        const room = rooms.get(player.roomCode);
-        if (!room) return;
-
-        if (player.id === room.hostId) {
-          broadcastToRoom(player.roomCode, {
-            type: 'mods_list',
-            mods: room.mods || msg.mods || {}
-          });
-        }
-        break;
-      }
-
-      case 'request_mod': {
-        if (!player.roomCode) return;
-        broadcastToRoom(player.roomCode, {
-          type: 'mod_request',
-          from: player.id,
-          modName: msg.modName
-        }, player.id);
-        break;
-      }
-
-      // ======================
-      // RELAY DE ARCHIVOS (fallback)
-      // ======================
-      case 'file_chunk': {
-        if (!player.roomCode || !msg.to) return;
-        sendToPlayer(player.roomCode, msg.to, {
-          type: 'file_chunk',
-          from: player.id,
-          modName: msg.modName,
-          chunkIndex: msg.chunkIndex,
-          totalChunks: msg.totalChunks,
-          data: msg.data
-        });
-        break;
-      }
-
-      case 'file_complete': {
-        if (!player.roomCode || !msg.to) return;
-        sendToPlayer(player.roomCode, msg.to, {
-          type: 'file_complete',
-          from: player.id,
-          modName: msg.modName
-        });
-        break;
-      }
-
-      // ======================
-      // MENSAJES DE JUEGO
-      // ======================
-      case 'game':
-      case 'hit':
-      case 'miss':
-      case 'ping':
-      case 'pong':
-      case 'ready':
-      case 'start':
-      case 'chat': {
-        if (player.roomCode) {
-          broadcastToRoom(player.roomCode, {
-            ...msg,
-            from: player.id,
-            name: player.name
-          }, player.id);
-        }
-        break;
-      }
-    }
+    handleMessage(player, msg);
   });
 
   ws.on('close', () => {
-    if (player.roomCode) {
-      const room = rooms.get(player.roomCode);
-      if (room) {
-        room.players.delete(player.id);
-
-        broadcastToRoom(player.roomCode, {
-          type: 'player_left',
-          id: player.id,
-          players: room.players.size
-        });
-
-        if (room.players.size === 0) {
-          rooms.delete(player.roomCode);
-          console.log(`[Sala] ${player.roomCode} eliminada`);
-        }
-      }
-    }
-    console.log(`[-] Desconectado: ${player.id}`);
+    leaveRoom(player);
+    console.log(`[-] Desconectado: ${id}`);
   });
 });
 
+// Sesiones HTTP inactivas: se sacan de la sala tras SESSION_TIMEOUT_MS sin actividad.
+setInterval(() => {
+  const now = Date.now();
+  for (const [sid, s] of sessions) {
+    if (now - s.lastSeen > SESSION_TIMEOUT_MS) {
+      leaveRoom(s.player);
+      sessions.delete(sid);
+    }
+  }
+}, 15000);
+
 server.listen(PORT, () => {
-  console.log(`Servidor FNF Online corriendo en puerto ${PORT}`);
+  console.log(`FNF Replay server en puerto ${PORT} (WebSocket + POST /replay)`);
 });
